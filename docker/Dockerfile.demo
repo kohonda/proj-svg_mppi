@@ -1,0 +1,82 @@
+#### Headless, self-terminating evaluation demo for SVG-MPPI (ICRA 2024).
+####
+#### Layered on the image built from the upstream `Dockerfile` (ROS Noetic, grid_map, OpenMP),
+#### this adds the bundled F1TENTH gym simulator (`src/simulator/f1tenth_gym`) to the same
+#### image, builds the whole catkin workspace (controllers, simulator bridge, eval node) and
+#### runs the paper's obstacle-avoidance evaluation (Berlin map, 5 random static obstacles per
+#### lap) without RViz, gnome-terminal or xdotool. CPU only; no GPU is needed.
+####
+#### Build (from the repository root):
+####   docker build -t svg-mppi:latest .
+####   docker build -f docker/Dockerfile.demo -t svg-mppi:demo .
+#### (use --build-arg BASE_IMAGE=<tag> if the upstream image has another tag)
+####
+#### Run (default: svg_mppi, 10 trials with 5 static obstacles; prints per-trial progress, a
+#### summary table and "[demo] RESULT: PASS|FAIL"; exits 0|1):
+####   docker run --rm --name svg_mppi_demo svg-mppi:demo
+#### Options (environment variables, see docker/demo/run_demo.sh):
+####   -e DEMO_MODES="svg_mppi forward_mppi"   controllers to evaluate (svg_mppi, sv_mpc,
+####                                           reverse_mppi, forward_mppi)
+####   -e DEMO_TRIALS=10                       laps per controller (paper: 100 with obstacles,
+####                                           30 without)
+####   -e DEMO_OBSTACLES=5                     static obstacles (0 = path-tracking benchmark)
+####   -e DEMO_THREADS=<n>                     OpenMP threads of the MPPI solver
+####                                           (default: number of available CPUs)
+####   -e DEMO_FORWARD_STEER_COV=0.025         steer covariance of the forward_mppi baseline
+####   -e DEMO_MIN_SUCCESS=0.5                 PASS threshold on the svg_mppi success rate
+####   -v <dir>:/results -e DEMO_OUT=/results  keep the per-trial CSV files
+####
+#### Interactive shell (workspace sourced by the upstream entrypoint):
+####   docker run --rm -it svg-mppi:demo bash
+ARG BASE_IMAGE=svg-mppi:latest
+FROM ${BASE_IMAGE}
+
+SHELL ["/bin/bash", "-c"]
+USER root
+
+# Build/run dependencies that the upstream image does not install (rosdep keys of
+# local_costmap_generator, reference_sdf_generator and the simulator bridge).
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ros-noetic-pcl-ros \
+        ros-noetic-pcl-conversions \
+        ros-noetic-laser-geometry \
+        ros-noetic-voxel-grid \
+        ros-noetic-message-filters \
+        ros-noetic-tf \
+        ros-noetic-grid-map-filters \
+        ros-noetic-grid-map-loader \
+        ros-noetic-grid-map-cv \
+        libgl1-mesa-dev \
+        libglu1-mesa-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# F1TENTH gym (bundled copy). gym==0.19.0 has a setup.py that recent pip/setuptools reject,
+# so pip and setuptools are pinned to versions of its era before installing it.
+COPY src/simulator/f1tenth_gym /opt/f1tenth_gym
+RUN python3 -m pip install --no-cache-dir "pip==23.0.1" "setuptools==65.5.0" "wheel==0.38.4" && \
+    python3 -m pip install --no-cache-dir "gym==0.19.0" && \
+    python3 -m pip install --no-cache-dir PyOpenGL PyOpenGL_accelerate /opt/f1tenth_gym
+
+# Workspace: the repository itself is the catkin workspace (src/ holds the packages).
+COPY . /workspace
+WORKDIR /workspace
+RUN rm -rf build devel logs .catkin_tools && \
+    source /opt/ros/noetic/setup.bash && \
+    catkin config --extend /opt/ros/noetic && \
+    catkin build -j3 -p3 --no-status --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_WITH_GPU=OFF && \
+    chmod 755 docker/demo/run_demo.sh && \
+    chown -R developer:developer /workspace && \
+    mkdir -p /catkin_ws/src && ln -s /workspace/src/simulator /catkin_ws/src/f1tenth_gym_ros
+# (src/simulator/params.yaml expects the simulator package at /catkin_ws/src/f1tenth_gym_ros,
+#  its location in the upstream simulator image src/simulator/Dockerfile)
+
+# OMP_WAIT_POLICY=PASSIVE: with a CPU quota (docker run --cpus) the default spin-waiting
+# OpenMP threads of the three solver nodes starve each other (svg_mppi solve time rose from
+# ~28 ms to ~320 ms and the control rate fell from 40 Hz to 3 Hz in our tests).
+ENV OMP_WAIT_POLICY=PASSIVE \
+    ROS_HOME=/tmp/ros_home \
+    ROS_LOG_DIR=/tmp/ros_home/log \
+    PYTHONUNBUFFERED=1
+
+USER developer
+CMD ["/workspace/docker/demo/run_demo.sh"]
